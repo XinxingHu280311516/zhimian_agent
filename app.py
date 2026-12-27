@@ -14,6 +14,7 @@ from modules.database import execute,query
 from modules.resume import MAX_PDF_SIZE,extract_pdf_text,summarize_resume
 from modules.jd import recognize_jd_image
 from modules.intetviewer import start,chat,get_history
+from modules.redis_client import SessionBusyError
 
 #牵制动作：创建fastapi的app对象
 app = FastAPI(title='AI 智面')
@@ -231,8 +232,11 @@ def interview_chat(req:ChatRequest,user:dict = Depends(get_current_user)):
     if not req.session_id.startswith(f"u{user['id']}"):
         raise HTTPException(status_code=400,detail='无权访问该会话')
 
-    #11.2-调用chat函数实现后续面试
-    return chat(req.session_id,req.user_input)
+    #11.2-调用chat函数实现后续面试（同会话串行，超时返回 409 让前端提示稍后重试）
+    try:
+        return chat(req.session_id,req.user_input)
+    except SessionBusyError as e:
+        raise HTTPException(status_code=409,detail=str(e))
 
 #12-恢复对话
 @app.get('/api/interview/history')

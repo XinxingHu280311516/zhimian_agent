@@ -98,7 +98,7 @@ uvicorn app:app --host 0.0.0.0 --port 8989
 2. **鉴权与会话隔离**：密码以 SHA-256 哈希入库，登录时用 `hmac.compare_digest` 做恒定时间比对；签发 HS256 JWT，通过 `Depends(get_current_user)` 统一保护业务接口；`session_id` 以 `u{user_id}-` 前缀生成，并在追问/历史接口校验归属，防止越权访问。
 3. **简历两段式处理**：先由 PyMuPDF 提取 PDF 文字层并落库，再调用大模型按「专业技能 / 项目经验 / 教育背景 / 实习或工作经历 / 整体表达与排版」五个维度输出结构化 JSON 评分与改进建议；原文与总结分开存储，避免重复解析。
 4. **JD 双入口归一**：支持直接粘贴文本或上传 PNG/JPG 图片；图片经 base64 编码送视觉模型提取岗位描述纯文本，统一写入 `jds` 表，后续面试逻辑无需区分来源。
-5. **Redis 短期记忆 + 轮次控制**：会话消息以 `interview:{session_id}:messages` 存入 Redis List，TTL 24 小时；每轮将简历总结/原文、JD、最近 30 条历史与当前回答拼入提示词，要求模型只返回包含 `evaluation`、`score`、`reference_answer`、`next_question` 的 JSON；达到最大轮数后只输出最终点评并结束面试。
+5. **Redis 短期记忆 + 轮次控制 + 会话互斥锁**：会话消息以 `interview:{session_id}:messages` 存入 Redis List，TTL 24 小时；每轮将简历总结/原文、JD、最近 30 条历史与当前回答拼入提示词，要求模型只返回包含 `evaluation`、`score`、`reference_answer`、`next_question` 的 JSON；轮次按「面试官已出题数」统计，达到最大轮数后只输出最终点评并结束面试。整个 `chat()` 由 `SETNX interview:lock:{session_id}` 互斥锁包住，同一会话多端并发提交时串行处理，等待超时返回 409 提示稍后重试。
 6. **前后端同源部署**：FastAPI 直接托管 `static/` 下的零构建原生前端，无需 Node 环境，启动后端即可使用完整 Web 工作台，桌面与移动端自适应。
 
 ## 接口一览
@@ -115,7 +115,7 @@ uvicorn app:app --host 0.0.0.0 --port 8989
 | `/api/jd/save` | POST | 保存文本 JD 或识别图片 JD | 是 |
 | `/api/jd/list` | GET | 查看当前用户的岗位列表 | 是 |
 | `/api/interview/start` | POST | 选择简历与 JD，生成第一道面试题与 `session_id` | 是 |
-| `/api/interview/chat` | POST | 提交回答，返回评分、点评、参考答案与下一题 | 是 |
+| `/api/interview/chat` | POST | 提交回答，返回评分、点评、参考答案与下一题（同会话加锁串行，繁忙返回 409） | 是 |
 | `/api/interview/history` | GET | 按 `session_id` 恢复面试对话记录 | 是 |
 
 ---
@@ -132,7 +132,7 @@ uvicorn app:app --host 0.0.0.0 --port 8989
 2. 基于 FastAPI 实现 12 个 REST 接口与 Pydantic 参数校验，使用 `HTTPBearer + Depends` 统一鉴权，并将原生 HTML/CSS/JS 前端同源挂载到 `/`。
 3. 简历链路采用「PyMuPDF 提取文字 → MySQL 存原文 → 大模型五维 JSON 总结 → 回写 `summary_json`」两段式处理，前端按需触发总结并展示评分与建议。
 4. JD 链路支持文本粘贴与图片上传两种入口，图片转 base64 后调用视觉模型识别为纯文本，统一落库 `jds` 表。
-5. 面试链路以 Redis List 维护短期记忆（TTL 24 小时），每轮把简历总结、JD、历史问答与当前回答拼入提示词，解析模型返回的评分/点评/参考答案/下一题 JSON，按 `MAX_INTERVIEW_ROUNDS` 控制结束条件，并支持通过 `session_id` 恢复对话。
+5. 面试链路以 Redis List 维护短期记忆（TTL 24 小时），用 SETNX 互斥锁包住整个 `chat()` 实现同会话串行，按面试官已出题数统计轮次；每轮把简历总结、JD、历史问答与当前回答拼入提示词，解析模型返回的评分/点评/参考答案/下一题 JSON，按 `MAX_INTERVIEW_ROUNDS` 控制结束条件，并支持通过 `session_id` 恢复对话。
 
 ### 遇到的问题
 
@@ -142,6 +142,7 @@ uvicorn app:app --host 0.0.0.0 --port 8989
 | 扫描件 PDF 无文字层或文件加密，解析结果为空、脏数据入库 | 限制上传 ≤10MB，检测 `is_encrypted`，提取文字少于 30 字直接返回明确错误提示 |
 | 多轮对话不断累积导致 prompt 过长、模型重复提问 | 简历/JD 注入前截断（2000/1500 字），历史仅取最近 30 条，提示词明确要求「严禁与历史题目重复」 |
 | Redis 会话长期驻留占内存，且存在越权访问他人会话的风险 | 设置 24 小时 TTL；`session_id` 绑定 `u{user_id}-` 前缀，在追问与历史接口校验用户归属 |
+| 多浏览器同时登录同一账号并操作同一场面试，无锁的「读历史 → 写回答 → 调模型 → 写入点评与下一题」会并发交错，导致追问重复、对话错配、轮次虚增提前结束 | 用 `SETNX interview:lock:{session_id}` 加互斥锁包住整个 `chat()`（随机 token + Lua 校验释放，最多等待 5 秒，超时返回 409）；轮次改按面试官已出题数统计，并在锁内读取一次消息快照统一计算 |
 | 密钥写进代码有泄露风险，多台机器配置不一致 | 所有密钥与连接参数集中在 `.env`，通过 `.gitignore` 排除，仓库仅保留 `.env.example` 模板 |
 
 ### 达到的目标
@@ -149,6 +150,7 @@ uvicorn app:app --host 0.0.0.0 --port 8989
 - 跑通「注册登录 → 简历解析与评分 → JD 文本/图片入库 → 多轮模拟面试 → 逐轮点评与历史恢复」完整业务闭环。
 - 通过结构化 JSON 约束和容错解析，让模型输出稳定可渲染，评分、点评、参考答案分字段展示。
 - 简历与 JD 存 MySQL、会话存 Redis，持久化与分析型数据职责清晰；模块边界明确，新增工具或题型只需扩展单个模块。
+- 同一账号多端并发操作同一面试会话时串行处理、轮次准确、历史不错乱，具备基本的多端并发安全性。
 - 前后端同源部署、零前端构建步骤，一条命令启动即可在桌面端与移动端演示。
 
 ### 安全说明

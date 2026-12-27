@@ -1,0 +1,10 @@
+fastapi>=0.110
+uvicorn[standard]>=0.29
+openai>=1.30
+python-dotenv>=1.0
+requests>=2.31
+pymysql>=1.1
+redis>=5.0,<6
+PyMuPDF>=1.24
+PyJWT>=2.8
+python-multipart>=0.0.9

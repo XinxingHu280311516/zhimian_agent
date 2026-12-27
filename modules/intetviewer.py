@@ -3,7 +3,7 @@ import json
 from modules.config import MAX_INTERVIEW_ROUNDS, TEXT_MODEL, client
 from modules.database import query
 from modules.redis_client import (
-    get_round_count, memory_ttl, save_message,get_message
+    get_round_count, memory_ttl, save_message, get_message, session_lock
 )
 
 # 进入提示词的材料长度上限（字符），防止对话越长 token 爆炸
@@ -41,7 +41,7 @@ def _render_history(messages):
         elif role == 'user':
             lines.append(f'面试者回答：{content}')
         elif role == 'evaluation':
-            lines.append(f"系统点评得分：{content.get('socre','?')}:{str(content.get('evaluation',''))}")
+            lines.append(f"系统点评得分：{content.get('score','?')}:{str(content.get('evaluation',''))}")
 
 #4-定义函数：获取简历和JD信息
 def _load_material(resume_id:int,jd_id:int):
@@ -111,103 +111,103 @@ def start(session_id:str,resume_id:int,jd_id:int):
 
 #后续所有面试
 #1-定义后续所有的面试函数:需要的参数，session_id,user_input
+# 用 SETNX 互斥锁包住整个流程，保证同一会话在多个浏览器并发提交时串行处理
 def chat(session_id,user_input):
+    with session_lock(session_id):
+        #2-获取这个用户的记忆（锁内读取，避免并发读到过期快照）
+        messages = get_message(session_id)
+        if not messages:
+            return {"error": "会话不存在或已过期，请重新开始面试"}
 
-    #2-设置轮数
-    round = get_round_count(session_id) + 1
+        #3-设置轮数：以面试官已出题数为准（start() 已出第 1 题，故第 1 次 chat 时 round=1）
+        round = sum(1 for m in messages if m.get('role') == 'interviewer')
 
+        #4-保存记忆：用户输入
+        save_message(session_id,'user',user_input)
 
-    #3-获取这个用户的记忆
-    messages = get_message(session_id)
-    if not messages:
-        return {"error": "会话不存在或已过期，请重新开始面试"}
+        #5-获取这个用户的简历和JD信息
+        meta = {}
+        for m in messages:
+            if m.get('role') == 'material':
+                meta = m['content']
+                break
+        material = _load_material(meta.get("resume_id", 0),meta.get("jd_id", 0))
 
-    #4-保存记忆：用户输入
-    save_message(session_id,'user',user_input)
+        #6-构建提示词
+        prompt = f'''
+        你是一位资深的技术面试官，正在对候选人进行模拟面试。
+        候选人刚刚回答了你的上一道面试题。请完成三件事：
+        1. evaluation：专业点评候选人的回答，指出亮点与不足；
+        2. reference_answer：这道题的参考答案要点；
+        3. next_question：结合简历与JD出一道新的面试题（严禁与历史题目重复）。
+        
+        严格要求：只输出 JSON，禁止输出任何其他内容。JSON 格式：
+        {{
+          "evaluation": "对候选人回答的专业点评",
+          "score": 70,
+          "reference_answer": "参考答案要点",
+          "next_question": "下一道面试题"
+        }}
+        score 为 0-100 的整数，代表这道题的回答质量。
+        
+        候选人简历（节选）：
+        {material['resume_text']}
+        
+        职位JD（节选）：
+        {material['jd_text']}
+        
+        面试对话历史：
+        {_render_history(messages)}
+        
+        候选人刚刚的回答：
+        {user_input[:2000]}
+        '''
 
-    #5-获取这个用户的简历和JD信息
-    meta = {}
-    for m in messages:
-        if m.get('role') == 'material':
-            meta = m['content']
-            break
-    material = _load_material(meta.get("resume_id", 0),meta.get("jd_id", 0))
+        #7-调用大模型生成一个JSON，JSON需要手动解析
+        result = _parse_json(_call_model(prompt))
 
-    #6-构建提示词
-    prompt = f'''
-    你是一位资深的技术面试官，正在对候选人进行模拟面试。
-    候选人刚刚回答了你的上一道面试题。请完成三件事：
-    1. evaluation：专业点评候选人的回答，指出亮点与不足；
-    2. reference_answer：这道题的参考答案要点；
-    3. next_question：结合简历与JD出一道新的面试题（严禁与历史题目重复）。
-    
-    严格要求：只输出 JSON，禁止输出任何其他内容。JSON 格式：
-    {{
-      "evaluation": "对候选人回答的专业点评",
-      "score": 70,
-      "reference_answer": "参考答案要点",
-      "next_question": "下一道面试题"
-    }}
-    score 为 0-100 的整数，代表这道题的回答质量。
-    
-    候选人简历（节选）：
-    {material['resume_text']}
-    
-    职位JD（节选）：
-    {material['jd_text']}
-    
-    面试对话历史：
-    {_render_history(messages)}
-    
-    候选人刚刚的回答：
-    {user_input[:2000]}
-    '''
+        #8-判断是否能够获取到JSON
+        if not result or 'evaluation' not in result:
+            result = {"evaluation": "点评生成异常，请重试本轮",
+                      "score": 0,
+                      "reference_answer": "",
+                      "next_question": ""}
 
-    #7-调用大模型生成一个JSON，JSON需要手动解析
-    result = _parse_json(_call_model(prompt))
+        #9-将点评和新的提问存入redis
+        save_message(session_id, "evaluation", {
+            "score": result.get("score", 0),
+            "evaluation": result.get("evaluation", ""),
+            "reference_answer": result.get("reference_answer", ""),
+        })
 
-    #8-判断是否能够获取到JSON
-    if not result or 'evaluation' not in result:
-        result = {"evaluation": "点评生成异常，请重试本轮流",
-                  "score": 0,
-                  "reference_answer": "",
-                  "next_question": ""}
+        #10-判断是否是最后一轮，是的话返回最后一轮带只带点评数据
+        if round >= MAX_INTERVIEW_ROUNDS:
+            return {
+                "finished": True,
+                "round": round,
+                "max_rounds": MAX_INTERVIEW_ROUNDS,
+                "score": result.get("score", 0),
+                "evaluation": result.get("evaluation", ""),
+                "reference_answer": result.get("reference_answer", ""),
+                "next_question": "",
+                "memory_ttl": memory_ttl(session_id),
+            }
 
-    #9-将点评和新的提问存入redis
-    save_message(session_id, "evaluation", {
-        "score": result.get("score", 0),
-        "evaluation": result.get("evaluation", ""),
-        "reference_answer": result.get("reference_answer", ""),
-    })
+        #11-如果大模型输出的问题有误兜底
+        next_question = result.get("next_question") or "请继续谈谈你简历中提到的项目难点。"
+        save_message(session_id, "interviewer", next_question)
 
-    #10-判断是否是最后一轮，是的话返回最后一轮带只带点评数据
-    if round >= MAX_INTERVIEW_ROUNDS:
+        #12-返回数据
         return {
-            "finished": True,
+            "finished": False,
             "round": round,
             "max_rounds": MAX_INTERVIEW_ROUNDS,
             "score": result.get("score", 0),
             "evaluation": result.get("evaluation", ""),
             "reference_answer": result.get("reference_answer", ""),
-            "next_question": "",
+            "next_question": next_question,
             "memory_ttl": memory_ttl(session_id),
         }
-
-    #11-如果大模型输出的问题有误兜底
-    next_question = result.get("next_question") or "请继续谈谈你简历中提到的项目难点。"
-    save_message(session_id, "interviewer", next_question)
-
-    #12-返回数据
-    return {
-        "finished": False,
-        "round": round,
-        "max_rounds": MAX_INTERVIEW_ROUNDS,
-        "score": result.get("score", 0),
-        "evaluation": result.get("evaluation", ""),
-        "reference_answer": result.get("reference_answer", ""),
-        "next_question": next_question,
-        "memory_ttl": memory_ttl(session_id),
-    }
 
 ##################################### 恢复面试 ####################################################
 

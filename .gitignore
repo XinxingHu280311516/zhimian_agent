@@ -17,6 +17,7 @@ env/
 # IDE / 编辑器
 .idea/
 .vscode/
+.workbuddy/
 *.swp
 
 # 个人简历等含隐私的材料
